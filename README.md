@@ -38,14 +38,16 @@ flowchart LR
 | Older | Newer | Download |
 | Exists | Missing | Upload |
 | Missing | Exists | Download |
-| Deleted here | Exists | Delete from Drive |
+| Deleted here | Not edited since | Mark as deleted in Drive |
+| Not edited since | Marked as deleted | Delete here |
 
-The last row needs a record of the deletion (a tombstone). Without one, a deleted note looks the same as a note this device has never seen, and would come straight back.
+A deletion needs its own record (a tombstone), because a missing note is ambiguous: it could be deleted, or simply new. So a deleted note leaves a small empty marker in Drive, and every other device that sees it deletes its copy too. If the note was edited after it was deleted elsewhere, the edit wins and the note comes back.
+
+A note is never deleted just because Drive doesn't have it. Otherwise, connecting a different Google account would wipe every note on the device.
 
 ## Known limits
 
 - If the same note is edited on two devices between syncs, the newer edit wins and the older one is replaced.
-- Deletions are recorded only on the device where they happen. Another device that still has the note uploads it again on its next sync.
 - Ticking a checkbox rewrites the whole note from the syntax tree, so formatting such as `*` bullets can change to `-`.
 
 ## Run it locally

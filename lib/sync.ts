@@ -1,4 +1,4 @@
-import { db, type Document } from '@/db/dexie';
+import { db, type Document, type Tombstone } from '@/db/dexie';
 
 interface GDriveFileMetadata {
   id: string;
@@ -10,6 +10,7 @@ interface GDriveFileMetadata {
     deviceId?: string;
     revisionId?: string;
     title?: string;
+    deletedAt?: string; // set when the note was deleted on some device
   };
   modifiedTime?: string;
 }
@@ -45,14 +46,23 @@ export class GDriveSyncEngine {
    * List files stored in the appDataFolder
    */
   async listFiles(): Promise<GDriveFileMetadata[]> {
-    const url = 'https://www.googleapis.com/drive/v3/files?' + new URLSearchParams({
-      spaces: 'appDataFolder',
-      fields: 'files(id, name, mimeType, appProperties, modifiedTime)',
-      pageSize: '1000',
-    }).toString();
+    const files: GDriveFileMetadata[] = [];
+    let pageToken = '';
 
-    const data = await this.apiCall(url).then(res => res.json());
-    return data.files || [];
+    do {
+      const params = new URLSearchParams({
+        spaces: 'appDataFolder',
+        fields: 'nextPageToken, files(id, name, mimeType, appProperties, modifiedTime)',
+        pageSize: '1000',
+      });
+      if (pageToken) params.set('pageToken', pageToken);
+
+      const data = await this.apiCall(`https://www.googleapis.com/drive/v3/files?${params}`).then(res => res.json());
+      files.push(...(data.files || []));
+      pageToken = data.nextPageToken || '';
+    } while (pageToken);
+
+    return files;
   }
 
   /**
@@ -120,6 +130,7 @@ export class GDriveSyncEngine {
         deviceId: doc.deviceId,
         revisionId: doc.revisionId,
         title: encodeURIComponent(doc.title),
+        deletedAt: null, // an edit made after a deletion brings the note back
       },
     };
 
@@ -151,16 +162,30 @@ export class GDriveSyncEngine {
   }
 
   /**
-   * Delete a file on Google Drive
+   * Replace a deleted note's file with an empty marker.
+   * The marker stays in Drive so that other devices delete their copy too. If the file just
+   * disappeared, they could not tell a deleted note from one that was never uploaded.
    */
-  async deleteFile(gdriveId: string): Promise<void> {
-    const url = `https://www.googleapis.com/drive/v3/files/${gdriveId}`;
-    await this.apiCall(url, { method: 'DELETE' });
+  async markFileDeleted(gdriveId: string, deletedAt: number): Promise<void> {
+    const metadata = {
+      appProperties: { deletedAt: String(deletedAt), updatedAt: String(deletedAt), title: null },
+    };
+    const boundary = 'foo_bar_baz_boundary';
+    const body =
+      `\r\n--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}` +
+      `\r\n--${boundary}\r\nContent-Type: text/markdown; charset=UTF-8\r\n\r\n` +
+      `\r\n--${boundary}--`;
+
+    await this.apiCall(`https://www.googleapis.com/upload/drive/v3/files/${gdriveId}?uploadType=multipart`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
+      body,
+    });
   }
 
   /**
    * Run the sync algorithm:
-   * Local IndexedDB <-> GDrive AppData
+   * Local IndexedDB <-> GDrive AppData. The newest change wins, and a deletion counts as a change.
    */
   async sync(onProgress: (msg: string) => void): Promise<void> {
     onProgress('Fetching Google Drive index...');
@@ -170,8 +195,8 @@ export class GDriveSyncEngine {
     const localDocs = await db.documents.toArray();
 
     // Load deletion tombstones from preferences to identify locally deleted documents
-    const tombstones = await db.preferences.get('deleted_document_tombstones').then(pref => pref ? pref.value : []);
-    const tombstoneMap = new Map<string, any>();
+    const tombstones: Tombstone[] = (await db.preferences.get('deleted_document_tombstones'))?.value ?? [];
+    const tombstoneMap = new Map<string, Tombstone>();
     for (const t of tombstones) {
       tombstoneMap.set(t.id, t);
     }
@@ -210,7 +235,14 @@ export class GDriveSyncEngine {
         const remoteUpdatedAt = Number(remoteFile.appProperties?.updatedAt || '0');
         const localUpdatedAt = localDoc.updatedAt;
 
-        if (localUpdatedAt > remoteUpdatedAt) {
+        if (remoteFile.appProperties?.deletedAt && remoteUpdatedAt >= localUpdatedAt) {
+          // Deleted on another device after the last edit here -> Delete the local copy
+          onProgress(`Removing deleted document: ${localDoc.title}...`);
+          await db.transaction('rw', db.documents, db.revisions, async () => {
+            await db.documents.delete(localDoc.id);
+            await db.revisions.where('docId').equals(localDoc.id).delete();
+          });
+        } else if (localUpdatedAt > remoteUpdatedAt) {
           // Local is newer -> Upload updates
           onProgress(`Saving local updates to Drive: ${localDoc.title}...`);
           try {
@@ -249,16 +281,21 @@ export class GDriveSyncEngine {
       }
     }
 
-    // Process remote files that don't exist locally (Download or Delete from Drive if deleted locally)
+    // Process remote files that don't exist locally (Download, or mark as deleted if deleted locally)
     const tombstonesToRemove: string[] = [];
     for (const [id, remoteFile] of remoteMap.entries()) {
       if (!localMap.has(id)) {
         const tombstone = tombstoneMap.get(id);
-        if (tombstone) {
+        const remoteUpdatedAt = Number(remoteFile.appProperties?.updatedAt || '0');
+
+        if (remoteFile.appProperties?.deletedAt) {
+          // Already marked as deleted -> Nothing left to do
+          tombstonesToRemove.push(id);
+        } else if (tombstone && tombstone.deletedAt >= remoteUpdatedAt) {
           const title = decodeURIComponent(remoteFile.appProperties?.title || remoteFile.name.replace('.md', ''));
           onProgress(`Deleting remote file from Drive: ${title}...`);
           try {
-            await this.deleteFile(remoteFile.id);
+            await this.markFileDeleted(remoteFile.id, tombstone.deletedAt);
             tombstonesToRemove.push(id);
           } catch (err) {
             console.error(`Failed deleting ${title} from Drive`, err);
@@ -285,6 +322,7 @@ export class GDriveSyncEngine {
             };
 
             await db.documents.add(newDoc);
+            tombstonesToRemove.push(id); // edited elsewhere after it was deleted here
           } catch (err) {
             console.error(`Failed importing ${remoteFile.name} from Drive`, err);
           }
@@ -293,7 +331,7 @@ export class GDriveSyncEngine {
     }
 
     // Clean up local tombstones that are no longer present on Google Drive
-    const finalTombstones = tombstones.filter((t: any) => {
+    const finalTombstones = tombstones.filter((t) => {
       return remoteMap.has(t.id) && !tombstonesToRemove.includes(t.id);
     });
     await db.preferences.put({ key: 'deleted_document_tombstones', value: finalTombstones });
