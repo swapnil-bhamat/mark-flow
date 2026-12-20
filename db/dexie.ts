@@ -20,6 +20,13 @@ export interface Revision {
   timestamp: number;
 }
 
+/** Remembers a note deleted on this device until the deletion has reached Google Drive. */
+export interface Tombstone {
+  id: string;
+  gdriveId?: string;
+  deletedAt: number;
+}
+
 export interface Preference {
   key: string;
   value: any;

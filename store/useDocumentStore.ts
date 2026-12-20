@@ -147,6 +147,9 @@ export const useDocumentStore = create<DocumentStore>((set, get) => ({
             activeDoc: active, 
             taskStats: getMarkdownTaskStats(active.content) 
           });
+        } else {
+          // The open note was deleted on another device
+          await get().selectDocument(docs[0]?.id ?? null);
         }
       } else if (docs.length > 0) {
         // Auto-select the first document on initial load

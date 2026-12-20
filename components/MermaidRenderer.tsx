@@ -26,7 +26,7 @@ export const MermaidRenderer: React.FC<MermaidRendererProps> = ({ code, theme = 
           mermaid.initialize({
             startOnLoad: false,
             theme: theme === 'dark' ? 'dark' : 'neutral',
-            securityLevel: 'loose',
+            securityLevel: 'strict', // diagrams can come from imported notes, so no scripts or click handlers
             fontFamily: 'var(--font-geist-mono), monospace',
             themeVariables: {
               background: '#0a0a0c',
