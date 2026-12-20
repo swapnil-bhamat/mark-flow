@@ -1,76 +1,83 @@
-# 🚀 MarkFlow — Interactive Local-First Markdown PWA
+# MarkFlow
 
-MarkFlow is a production-grade, progressive web application (PWA) built with **Next.js 16 (App Router)**, **React 19**, **TypeScript**, and **Tailwind CSS**. It provides a fully offline-capable, local-first editing workspace featuring real-time interactive checklist previews, Mermaid.js diagram compilation, and a fully hardened Google Drive REST sync engine with robust deletion tombstone reconciliation.
+A Markdown workspace that runs in the browser, works offline and can sync your notes to your own Google Drive.
 
----
+**Try it: <https://mark-flow.netlify.app>** (no account needed)
 
-## ⚡ Core Technical Highlights
+![A release checklist in MarkFlow's preview, with two of three items ticked](docs/screenshot.webp)
 
-1. **AST-Driven Interactive Checklists:** Checklist checkboxes in the rendered HTML preview are live. Clicking one parses the raw markdown text to an **Abstract Syntax Tree (AST)**, updates the state, and compiles it back to markdown in real-time, keeping markdown as the absolute single source of truth.
-2. **Offline-First & Debounced Autosave (Dexie.js):** All documents, history, and user settings are stored locally in the browser's **IndexedDB** using Dexie.js. Local state changes update instantly in the UI, with high-frequency database operations protected by a debounced background thread.
-3. **Google Drive REST Sync & Tombstone Engine:** Directly synchronizes local notes with a secure, hidden `appDataFolder` in the user's Google Account. Includes a custom **deletion tombstone algorithm** to ensure local note deletions are propagated to the cloud rather than getting restored.
-4. **Onboarding Welcome Note Safeguard:** Tracks app onboarding lifecycle. Prevents deleted welcome notes from ghosting back when the database is empty.
-5. **Security Hardening:** Fully audited package dependencies with **zero vulnerabilities** achieved using strict package overrides.
-6. **Ultra-Clean Glassmorphic Aesthetics:** Refined, space-saving sidebar with direct social connectivity (GitHub, LinkedIn, Email), PWA app icon branding, and rich micro-animations.
+## What it does
 
----
+- **Live checklists:** tick a checkbox in the preview and the Markdown source changes with it.
+- **Diagrams:** Mermaid code blocks are drawn in the preview.
+- **Offline:** notes are saved in the browser, and the app can be installed on a phone or desktop.
+- **Import and export:** drop in a `.md` file, or download a note as one.
+- **Google Drive sync (optional):** notes go to a hidden app folder in your own Drive. There is no MarkFlow server.
 
-## 📁 Workspace Architecture Layout
+Built with Next.js 16, React 19, TypeScript, Zustand, Dexie (IndexedDB), unified/remark and Tailwind CSS.
 
-* `/app/layout.tsx`: Configures standard PWA manifests, page metadata, and font files.
-* `/app/page.tsx`: Single Page Application (SPA) dashboard housing sidebar navigators, settings, and workspaces.
-* `/components/`:
-  * `MarkdownEditor`: Monospace editor with line numbers and custom tab indentation helpers.
-  * `MarkdownPreview`: unified AST parser converting markdown to interactive components and glassmorphic tables.
-  * `MermaidRenderer`: Lazy-loaded, sandboxed diagram compiler with graceful compilation error handling.
-  * `FileUploader`: Drag & drop markdown importer leveraging `react-dropzone`.
-  * `SyncStatus`: Google API authorization widget and status reporter.
-* `/db/dexie.ts`: Dexie.js client-side database schema and preferences setup.
-* `/lib/`:
-  * `markdown.ts`: unified and rehype AST manipulation utilities.
-  * `sync.ts`: Google Drive file comparison, change propagation, and deletion tombstone sync engine.
-* `/store/useDocumentStore.ts`: Zustand global state container with autosave timeouts and document actions.
+## How it works
 
----
+```mermaid
+flowchart LR
+  Editor --> Store[Zustand store]
+  Preview -- checkbox click --> AST[Markdown syntax tree] --> Store
+  Store -- saves 600 ms after the last change --> DB[(IndexedDB)]
+  DB <--> Sync[Sync engine] <--> Drive[Google Drive app folder]
+```
 
-## 🛠️ Local Development & Operations
+**The Markdown text is the only source of truth.** A checkbox click doesn't edit the preview. `lib/markdown.ts` parses the note into a syntax tree, flips that one item and writes the tree back to Markdown. Counting items in the tree, and not with a regular expression, means a `- [ ]` inside a code block isn't mistaken for a task.
 
-### Prerequisites
-* Node.js v18.x or newer
-* npm package manager
+**IndexedDB comes first, Drive second.** Every edit is saved locally, so the app never waits for the network. Sync runs when you connect or press the sync button.
 
-### 1. Installation
-Clone the repository and install the dependencies:
+**Sync compares each note's last edit time** (`lib/sync.ts`):
+
+| On this device | In Drive | Result |
+|---|---|---|
+| Newer | Older | Upload |
+| Older | Newer | Download |
+| Exists | Missing | Upload |
+| Missing | Exists | Download |
+| Deleted here | Exists | Delete from Drive |
+
+The last row needs a record of the deletion (a tombstone). Without one, a deleted note looks the same as a note this device has never seen, and would come straight back.
+
+## Known limits
+
+- If the same note is edited on two devices between syncs, the newer edit wins and the older one is replaced.
+- Deletions are recorded only on the device where they happen. Another device that still has the note uploads it again on its next sync.
+- Ticking a checkbox rewrites the whole note from the syntax tree, so formatting such as `*` bullets can change to `-`.
+
+## Run it locally
+
+Needs Node.js 20.9 or newer.
+
 ```bash
 npm install
-```
-
-### 2. Development Mode
-Run the hot-reloading development server:
-```bash
-npm run dev
-```
-Open [http://localhost:3000](http://localhost:3000) in your web browser.
-
-### 3. Production Compilation
-Verify, build, and run the production-optimized build:
-```bash
+npm run dev     # http://localhost:3000
 npm run build
-npm run start
 ```
 
----
+<details>
+<summary>Set up Google Drive sync</summary>
 
-## ☁️ Configuring Google Drive Cloud Sync
+You need your own Google OAuth client ID:
 
-To set up the cloud sync integration:
-1. Navigate to the **[Google Cloud Console](https://console.cloud.google.com/)**.
-2. Create a project, enable the **Google Drive API**.
-3. Configure the **OAuth Consent Screen**:
-   * Application Type: *External*.
-   * Add scopes: `.../auth/drive.appdata`, `.../auth/userinfo.email`, and `.../auth/userinfo.profile`.
-   * Add your Google test accounts under *Test users*.
-4. Go to **Credentials** -> **Create Credentials** -> **OAuth Client ID**:
-   * Application Type: *Web Application*.
-   * Authorized JavaScript Origins: Add `http://localhost:3000` (and your production domain).
-5. Paste the generated **Client ID** inside the app Settings card in the sidebar and click **Connect Google Drive** to authorize!
+1. In the [Google Cloud Console](https://console.cloud.google.com/), create a project and enable the **Google Drive API**.
+2. Set up the **OAuth consent screen** as *External* with the scopes `drive.appdata`, `userinfo.email` and `userinfo.profile`, and add your account as a test user.
+3. Create an **OAuth client ID** of type *Web application*, with `http://localhost:3000` (and your own domain) as an authorized JavaScript origin.
+4. Paste the client ID into the sync settings in the app's sidebar and connect.
+
+</details>
+
+## Where things are
+
+| Path | What it holds |
+|---|---|
+| `app/page.tsx` | The workspace: sidebar, editor and preview |
+| `components/` | Editor, preview, Mermaid diagrams, file import and sync status |
+| `lib/markdown.ts` | Checkbox changes and progress counts |
+| `lib/sync.ts` | Google Drive sync |
+| `store/useDocumentStore.ts` | App state and autosave |
+| `db/dexie.ts` | IndexedDB tables |
+| `public/sw.js` | Service worker for offline use |
